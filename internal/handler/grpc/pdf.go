@@ -200,6 +200,10 @@ func (h *PdfHandler) DownloadScreenrecordingArchive(req *pdfapi.DownloadScreenre
 		return err
 	}
 
+	if !service.CanDownloadRecords(opts.Auth) {
+		return service.ErrDownloadRecordsForbidden()
+	}
+
 	archiveRequest := &domain.DownloadScreenrecordingArchiveRequest{
 		AgentID: req.GetAgentId(),
 		FileIDs: req.GetFileIds(),
@@ -322,6 +326,10 @@ func (h *PdfHandler) DownloadCallScreenrecordingArchive(req *pdfapi.DownloadCall
 	opts, err := options.NewCreateOptions(ctx)
 	if err != nil {
 		return err
+	}
+
+	if !service.CanDownloadRecords(opts.Auth) {
+		return service.ErrDownloadRecordsForbidden()
 	}
 
 	archiveRequest := &domain.DownloadCallScreenrecordingArchiveRequest{
