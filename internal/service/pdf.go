@@ -14,6 +14,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/webitel/media-exporter/api/storage"
+	"github.com/webitel/media-exporter/auth"
 	"github.com/webitel/media-exporter/internal/cache"
 	"github.com/webitel/media-exporter/internal/domain/model/options"
 	domain "github.com/webitel/media-exporter/internal/domain/model/pdf"
@@ -173,6 +174,11 @@ func (s *PdfServiceImpl) DownloadScreenrecordingArchive(ctx context.Context, opt
 		return err
 	}
 
+	files, err = s.playbackPeriodFiles(ctx, opts.Auth, files)
+	if err != nil {
+		return err
+	}
+
 	domainID := opts.Auth.GetDomainId()
 	entries := make([]util.ZipStreamEntry, 0, len(files))
 	usedNames := make(map[string]struct{}, len(files))
@@ -226,6 +232,59 @@ func archiveEntryName(name, mimeType, fallback string) string {
 		name += expectedExt
 	}
 	return name
+}
+
+const (
+	permissionDownloadRecordFile    = "download_record_file"
+	permissionPlaybackRecordFile    = "playback_record_file"
+	permissionTimeLimitedRecordFile = "time_limited_record_file"
+	scopeRecordFile                 = "record_file"
+)
+
+// CanDownloadRecords reports whether the caller may download recordings.
+func CanDownloadRecords(a auth.Auther) bool {
+	perms := a.GetPermissions()
+	return slices.Contains(perms, permissionDownloadRecordFile) &&
+		a.CheckObacAccess(scopeRecordFile, auth.Read) &&
+		(slices.Contains(perms, permissionPlaybackRecordFile) || slices.Contains(perms, permissionTimeLimitedRecordFile))
+}
+
+func ErrDownloadRecordsForbidden() error {
+	return errors.Forbidden("no permission to download records")
+}
+
+// playbackPeriodFiles keeps only the records the caller may play back.
+func (s *PdfServiceImpl) playbackPeriodFiles(ctx context.Context, a auth.Auther, files []*storage.File) ([]*storage.File, error) {
+	if slices.Contains(a.GetPermissions(), permissionPlaybackRecordFile) {
+		return files, nil
+	}
+
+	days, err := s.store.GetPlaybackPeriodDays(ctx, a.GetDomainId())
+	if err != nil {
+		return nil, err
+	}
+
+	files = filterPlaybackPeriod(files, time.Now(), days)
+	if len(files) == 0 {
+		return nil, errors.Forbidden("records are outside the playback period")
+	}
+	return files, nil
+}
+
+// filterPlaybackPeriod keeps files uploaded within the last days; nil days keeps none.
+func filterPlaybackPeriod(files []*storage.File, now time.Time, days *int64) []*storage.File {
+	if days == nil {
+		return nil
+	}
+
+	from := now.Add(-24 * time.Hour * time.Duration(*days)).UnixMilli()
+	res := make([]*storage.File, 0, len(files))
+	for _, f := range files {
+		if f.GetUploadedAt() > from {
+			res = append(res, f)
+		}
+	}
+	return res
 }
 
 // --- Screenshot Archive (ZIP) Exports ---
@@ -659,6 +718,11 @@ func (s *PdfServiceImpl) DownloadCallScreenrecordingArchive(ctx context.Context,
 	ctx = util.ForwardIncomingHeaders(ctx, []string{"authorization", "x-req-id", "x-webitel-access"})
 
 	files, err := s.searchCallScreenrecordingArchiveFiles(ctx, req)
+	if err != nil {
+		return err
+	}
+
+	files, err = s.playbackPeriodFiles(ctx, opts.Auth, files)
 	if err != nil {
 		return err
 	}
