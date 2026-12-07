@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -343,6 +344,30 @@ func parseSort(sort string) string {
 	}
 
 	return column + " " + direction
+}
+
+func (m *Pdf) GetPlaybackPeriodDays(ctx context.Context, domainID int64) (int64, error) {
+	db, err := m.storage.Database()
+	if err != nil {
+		return 0, dberr.NewDBInternalError("get_playback_period_days", err)
+	}
+
+	var value string
+
+	err = db.QueryRow(ctx, `select s.value::text
+from call_center.system_settings s
+where s.domain_id = $1 and s.name = 'period_to_playback_records'`, domainID).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+
+	if err != nil {
+		return 0, dberr.NewDBInternalError("get_playback_period_days", err)
+	}
+
+	days, _ := strconv.ParseInt(value, 10, 64)
+
+	return days, nil
 }
 
 func NewPdfStore(store *Store) (store.PdfStore, error) {
