@@ -35,6 +35,6 @@ type PdfStore interface {
 	// DeletePdfExportRecord removes a specific record from the history.
 	DeletePdfExportRecord(opts *options.DeleteOptions, recordID int64) error
 
-	// GetPlaybackPeriodDays returns the time-limited playback period of the domain, nil when it is not set.
-	GetPlaybackPeriodDays(ctx context.Context, domainID int64) (*int64, error)
+	// GetPlaybackPeriodDays returns the time-limited playback period of the domain, 0 when it is not set.
+	GetPlaybackPeriodDays(ctx context.Context, domainID int64) (int64, error)
 }

@@ -167,6 +167,10 @@ func (s *PdfServiceImpl) DownloadScreenrecordingArchive(ctx context.Context, opt
 		return errors.BadRequest("agent_id is required")
 	}
 
+	if err := checkDownloadRecords(opts.Auth); err != nil {
+		return err
+	}
+
 	ctx = util.ForwardIncomingHeaders(ctx, []string{"authorization", "x-req-id", "x-webitel-access"})
 
 	files, err := s.searchScreenrecordingArchiveFiles(ctx, req)
@@ -239,18 +243,27 @@ const (
 	permissionPlaybackRecordFile    = "playback_record_file"
 	permissionTimeLimitedRecordFile = "time_limited_record_file"
 	scopeRecordFile                 = "record_file"
+
+	errIDNoPermissionRecordFile = "call.recordings.access.forbidden"
+	errIDNoDownloadRecordFile   = "call.recordings.download.forbidden"
 )
 
-// CanDownloadRecords reports whether the caller may download recordings.
-func CanDownloadRecords(a auth.Auther) bool {
+// checkDownloadRecords applies the storage rule for downloading records:
+// playback or time-limited, download_record_file and read access to record_file.
+func checkDownloadRecords(a auth.Auther) error {
 	perms := a.GetPermissions()
-	return slices.Contains(perms, permissionDownloadRecordFile) &&
-		a.CheckObacAccess(scopeRecordFile, auth.Read) &&
-		(slices.Contains(perms, permissionPlaybackRecordFile) || slices.Contains(perms, permissionTimeLimitedRecordFile))
-}
+	if !slices.Contains(perms, permissionPlaybackRecordFile) && !slices.Contains(perms, permissionTimeLimitedRecordFile) {
+		return errors.Forbidden("no permission to play back records", errors.WithID(errIDNoPermissionRecordFile))
+	}
 
-func ErrDownloadRecordsForbidden() error {
-	return errors.Forbidden("no permission to download records")
+	scope := a.GetObjectScope(scopeRecordFile)
+	canRead := scope != nil && (!scope.IsObacUsed() && !scope.IsRbacUsed() || strings.Contains(scope.GetAccess(), "r"))
+
+	if !slices.Contains(perms, permissionDownloadRecordFile) || !canRead {
+		return errors.Forbidden("no permission to download records", errors.WithID(errIDNoDownloadRecordFile))
+	}
+
+	return nil
 }
 
 // playbackPeriodFiles keeps only the records the caller may play back.
@@ -266,24 +279,23 @@ func (s *PdfServiceImpl) playbackPeriodFiles(ctx context.Context, a auth.Auther,
 
 	files = filterPlaybackPeriod(files, time.Now(), days)
 	if len(files) == 0 {
-		return nil, errors.Forbidden("records are outside the playback period")
+		return nil, errors.Forbidden("records are outside the playback period", errors.WithID(errIDNoPermissionRecordFile))
 	}
+
 	return files, nil
 }
 
-// filterPlaybackPeriod keeps files uploaded within the last days; nil days keeps none.
-func filterPlaybackPeriod(files []*storage.File, now time.Time, days *int64) []*storage.File {
-	if days == nil {
-		return nil
-	}
-
-	from := now.Add(-24 * time.Hour * time.Duration(*days)).UnixMilli()
+// filterPlaybackPeriod keeps files uploaded within the last days; zero days keeps none.
+func filterPlaybackPeriod(files []*storage.File, now time.Time, days int64) []*storage.File {
+	from := now.Add(-24 * time.Hour * time.Duration(days)).UnixMilli()
 	res := make([]*storage.File, 0, len(files))
+
 	for _, f := range files {
 		if f.GetUploadedAt() > from {
 			res = append(res, f)
 		}
 	}
+
 	return res
 }
 
@@ -713,6 +725,10 @@ func (s *PdfServiceImpl) searchCallScreenrecordingArchiveFiles(ctx context.Conte
 func (s *PdfServiceImpl) DownloadCallScreenrecordingArchive(ctx context.Context, opts *options.CreateOptions, req *domain.DownloadCallScreenrecordingArchiveRequest, w io.Writer) error {
 	if req.CallID == "" {
 		return errors.BadRequest("call_id is required")
+	}
+
+	if err := checkDownloadRecords(opts.Auth); err != nil {
+		return err
 	}
 
 	ctx = util.ForwardIncomingHeaders(ctx, []string{"authorization", "x-req-id", "x-webitel-access"})

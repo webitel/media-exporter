@@ -37,10 +37,10 @@ type fakePdfStore struct {
 	records []*domain.HistoryRecord
 	opts    *options.CreateOptions
 	request *domain.PdfArchiveRequestOptions
-	days    *int64
+	days    int64
 }
 
-func (s *fakePdfStore) GetPlaybackPeriodDays(context.Context, int64) (*int64, error) {
+func (s *fakePdfStore) GetPlaybackPeriodDays(context.Context, int64) (int64, error) {
 	return s.days, nil
 }
 
@@ -364,7 +364,7 @@ func assertArchiveEntries(t *testing.T, archive []byte, want []string) {
 	}
 }
 
-func TestCanDownloadRecords(t *testing.T) {
+func TestCheckDownloadRecords(t *testing.T) {
 	recordFile := func(obac bool, access string) map[string]*user_session.Scope {
 		return map[string]*user_session.Scope{scopeRecordFile: {Name: scopeRecordFile, Obac: obac, Access: access}}
 	}
@@ -373,22 +373,28 @@ func TestCanDownloadRecords(t *testing.T) {
 		name        string
 		permissions []string
 		scopes      map[string]*user_session.Scope
-		want        bool
+		superSelect bool
+		wantID      string
 	}{
-		{"playback, download and read", []string{permissionPlaybackRecordFile, permissionDownloadRecordFile}, recordFile(true, "r"), true},
-		{"time limited, download and read", []string{permissionTimeLimitedRecordFile, permissionDownloadRecordFile}, recordFile(true, "r"), true},
-		{"obac disabled", []string{permissionPlaybackRecordFile, permissionDownloadRecordFile}, recordFile(false, ""), true},
-		{"without download", []string{permissionPlaybackRecordFile}, recordFile(true, "r"), false},
-		{"without read", []string{permissionPlaybackRecordFile, permissionDownloadRecordFile}, recordFile(true, ""), false},
-		{"without record_file scope", []string{permissionPlaybackRecordFile, permissionDownloadRecordFile}, nil, false},
-		{"without playback and time limited", []string{permissionDownloadRecordFile}, recordFile(true, "r"), false},
+		{"playback, download and read", []string{permissionPlaybackRecordFile, permissionDownloadRecordFile}, recordFile(true, "r"), false, ""},
+		{"time limited, download and read", []string{permissionTimeLimitedRecordFile, permissionDownloadRecordFile}, recordFile(true, "r"), false, ""},
+		{"obac disabled", []string{permissionPlaybackRecordFile, permissionDownloadRecordFile}, recordFile(false, ""), false, ""},
+		{"without playback and time limited", []string{permissionDownloadRecordFile}, recordFile(true, "r"), false, errIDNoPermissionRecordFile},
+		{"without download", []string{permissionPlaybackRecordFile}, recordFile(true, "r"), false, errIDNoDownloadRecordFile},
+		{"without read", []string{permissionPlaybackRecordFile, permissionDownloadRecordFile}, recordFile(true, ""), false, errIDNoDownloadRecordFile},
+		{"super read without record_file read", []string{permissionPlaybackRecordFile, permissionDownloadRecordFile}, recordFile(true, ""), true, errIDNoDownloadRecordFile},
+		{"without record_file scope", []string{permissionPlaybackRecordFile, permissionDownloadRecordFile}, nil, false, errIDNoDownloadRecordFile},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s := &user_session.UserAuthSession{Permissions: tc.permissions, Scopes: tc.scopes}
-			if got := CanDownloadRecords(s); got != tc.want {
-				t.Errorf("CanDownloadRecords() = %v, want %v", got, tc.want)
+			s := &user_session.UserAuthSession{Permissions: tc.permissions, Scopes: tc.scopes, SuperSelect: tc.superSelect}
+
+			err := checkDownloadRecords(s)
+
+			gotID, _ := errors.Value(err, errors.ErrKeyID).(string)
+			if gotID != tc.wantID {
+				t.Errorf("checkDownloadRecords() id = %q, want %q (err %v)", gotID, tc.wantID, err)
 			}
 		})
 	}
@@ -400,15 +406,14 @@ func TestFilterPlaybackPeriod(t *testing.T) {
 		return &storage.File{Id: id, UploadedAt: now.Add(-24 * time.Hour * d).UnixMilli()}
 	}
 	files := []*storage.File{daysAgo(1, 1), daysAgo(2, 30), daysAgo(3, 100)}
-	thirty := int64(30)
 
 	cases := []struct {
 		name string
-		days *int64
+		days int64
 		want []int64
 	}{
-		{"period not set", nil, nil},
-		{"thirty days", &thirty, []int64{1}},
+		{"period not set", 0, nil},
+		{"thirty days", 30, []int64{1}},
 	}
 
 	for _, tc := range cases {
@@ -417,9 +422,11 @@ func TestFilterPlaybackPeriod(t *testing.T) {
 			for _, f := range filterPlaybackPeriod(files, now, tc.days) {
 				got = append(got, f.GetId())
 			}
+
 			if len(got) != len(tc.want) {
 				t.Fatalf("filterPlaybackPeriod() ids = %v, want %v", got, tc.want)
 			}
+
 			for i := range got {
 				if got[i] != tc.want[i] {
 					t.Fatalf("filterPlaybackPeriod() ids = %v, want %v", got, tc.want)
@@ -431,28 +438,29 @@ func TestFilterPlaybackPeriod(t *testing.T) {
 
 func TestPlaybackPeriodFiles(t *testing.T) {
 	old := &storage.File{Id: 1, UploadedAt: time.Now().Add(-100 * 24 * time.Hour).UnixMilli()}
-	thirty := int64(30)
 
 	cases := []struct {
 		name        string
 		permissions []string
-		days        *int64
+		days        int64
 		wantFiles   int
 		wantErr     bool
 	}{
-		{"playback keeps old files", []string{permissionPlaybackRecordFile}, &thirty, 1, false},
-		{"time limited drops old files", []string{permissionTimeLimitedRecordFile}, &thirty, 0, true},
-		{"time limited without period", []string{permissionTimeLimitedRecordFile}, nil, 0, true},
+		{"playback keeps old files", []string{permissionPlaybackRecordFile}, 30, 1, false},
+		{"time limited drops old files", []string{permissionTimeLimitedRecordFile}, 30, 0, true},
+		{"time limited without period", []string{permissionTimeLimitedRecordFile}, 0, 0, true},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &PdfServiceImpl{store: &fakePdfStore{days: tc.days}}
 			a := &user_session.UserAuthSession{Permissions: tc.permissions}
+
 			got, err := s.playbackPeriodFiles(context.Background(), a, []*storage.File{old})
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("playbackPeriodFiles() err = %v, wantErr %v", err, tc.wantErr)
 			}
+
 			if len(got) != tc.wantFiles {
 				t.Errorf("playbackPeriodFiles() files = %d, want %d", len(got), tc.wantFiles)
 			}
