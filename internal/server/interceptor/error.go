@@ -81,6 +81,11 @@ func logAndReturnGRPCError(ctx context.Context, err error, fullMethod string) er
 		id = "api.process.internal"
 
 	}
+	// Keep the id the error was created with, so clients can tell errors of one code apart.
+	if errID, ok := errors.Value(err, errors.ErrKeyID).(string); ok && errID != "" {
+		id = errID
+	}
+
 	grpcErr := &outerror.ApplicationError{
 		Id:            id,
 		DetailedError: err.Error(),
