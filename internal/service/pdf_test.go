@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -18,7 +17,6 @@ import (
 
 	"github.com/webitel/media-exporter/api/storage"
 	"github.com/webitel/media-exporter/auth"
-	"github.com/webitel/media-exporter/auth/session/user_session"
 	"github.com/webitel/media-exporter/internal/domain/model/options"
 	domain "github.com/webitel/media-exporter/internal/domain/model/pdf"
 	"github.com/webitel/media-exporter/internal/errors"
@@ -37,11 +35,6 @@ type fakePdfStore struct {
 	records []*domain.HistoryRecord
 	opts    *options.CreateOptions
 	request *domain.PdfArchiveRequestOptions
-	days    int64
-}
-
-func (s *fakePdfStore) GetPlaybackPeriodDays(context.Context, int64) (int64, error) {
-	return s.days, nil
 }
 
 func (s *fakePdfStore) ListDonePdfExports(opts *options.CreateOptions, req *domain.PdfArchiveRequestOptions) ([]*domain.HistoryRecord, error) {
@@ -74,6 +67,20 @@ type fakeFileClient struct {
 	files     []*storage.File
 	searchErr error
 	searches  []*storage.SearchScreenRecordingsRequest
+
+	forDownload bool
+}
+
+func (c *fakeFileClient) SearchScreenRecordingsByAgent(_ context.Context, in *storage.SearchScreenRecordingsByAgentRequest, _ ...grpc.CallOption) (*storage.ListFile, error) {
+	c.forDownload = in.GetForDownload()
+
+	return &storage.ListFile{Items: c.files}, c.searchErr
+}
+
+func (c *fakeFileClient) SearchScreenRecordingsByCall(_ context.Context, in *storage.SearchScreenRecordingsByCallRequest, _ ...grpc.CallOption) (*storage.ListFile, error) {
+	c.forDownload = in.GetForDownload()
+
+	return &storage.ListFile{Items: c.files}, c.searchErr
 }
 
 func (c *fakeFileClient) SearchScreenRecordings(_ context.Context, in *storage.SearchScreenRecordingsRequest, _ ...grpc.CallOption) (*storage.ListFile, error) {
@@ -364,106 +371,46 @@ func assertArchiveEntries(t *testing.T, archive []byte, want []string) {
 	}
 }
 
-func TestCheckDownloadRecords(t *testing.T) {
-	recordFile := func(obac bool, access string) map[string]*user_session.Scope {
-		return map[string]*user_session.Scope{scopeRecordFile: {Name: scopeRecordFile, Obac: obac, Access: access}}
-	}
+func TestArchiveSearchForDownload(t *testing.T) {
+	const forbidden = "call.recordings.download.forbidden"
+
+	storageErr := status.Error(codes.PermissionDenied, `{"id":"`+forbidden+`","detail":"Not allow"}`)
 
 	cases := []struct {
-		name        string
-		permissions []string
-		scopes      map[string]*user_session.Scope
-		superSelect bool
-		wantID      string
+		name     string
+		err      error
+		download func(s *PdfServiceImpl, opts *options.CreateOptions, w io.Writer) error
+		wantCode codes.Code
+		wantID   string
 	}{
-		{"playback, download and read", []string{permissionPlaybackRecordFile, permissionDownloadRecordFile}, recordFile(true, "r"), false, ""},
-		{"time limited, download and read", []string{permissionTimeLimitedRecordFile, permissionDownloadRecordFile}, recordFile(true, "r"), false, ""},
-		{"obac disabled", []string{permissionPlaybackRecordFile, permissionDownloadRecordFile}, recordFile(false, ""), false, ""},
-		{"without playback and time limited", []string{permissionDownloadRecordFile}, recordFile(true, "r"), false, errIDNoPermissionRecordFile},
-		{"without download", []string{permissionPlaybackRecordFile}, recordFile(true, "r"), false, errIDNoDownloadRecordFile},
-		{"without read", []string{permissionPlaybackRecordFile, permissionDownloadRecordFile}, recordFile(true, ""), false, errIDNoDownloadRecordFile},
-		{"super read without record_file read", []string{permissionPlaybackRecordFile, permissionDownloadRecordFile}, recordFile(true, ""), true, errIDNoDownloadRecordFile},
-		{"without record_file scope", []string{permissionPlaybackRecordFile, permissionDownloadRecordFile}, nil, false, errIDNoDownloadRecordFile},
+		{"agent", nil, downloadAgentRecords, codes.OK, ""},
+		{"agent forbidden", storageErr, downloadAgentRecords, codes.PermissionDenied, forbidden},
+		{"agent without storage id", status.Error(codes.Unavailable, "no connection"), downloadAgentRecords, codes.Unavailable, ""},
+		{"call", nil, downloadCallRecords, codes.OK, ""},
+		{"call forbidden", storageErr, downloadCallRecords, codes.PermissionDenied, forbidden},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s := &user_session.UserAuthSession{Permissions: tc.permissions, Scopes: tc.scopes, SuperSelect: tc.superSelect}
+			client := &fakeFileClient{files: []*storage.File{{Id: 1, MimeType: "video/mp4"}}, searchErr: tc.err}
+			s := &PdfServiceImpl{storageClient: client}
 
-			err := checkDownloadRecords(s)
+			err := tc.download(s, &options.CreateOptions{Auth: fakeAuth{}}, io.Discard)
+			if errors.Code(err) != tc.wantCode || errors.ID(err) != tc.wantID {
+				t.Errorf("got code %v and id %q, want %v and %q (err %v)", errors.Code(err), errors.ID(err), tc.wantCode, tc.wantID, err)
+			}
 
-			gotID, _ := errors.Value(err, errors.ErrKeyID).(string)
-			if gotID != tc.wantID {
-				t.Errorf("checkDownloadRecords() id = %q, want %q (err %v)", gotID, tc.wantID, err)
+			if !client.forDownload {
+				t.Error("records are searched without for_download")
 			}
 		})
 	}
 }
 
-func TestFilterPlaybackPeriod(t *testing.T) {
-	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
-	daysAgo := func(id int64, d time.Duration) *storage.File {
-		return &storage.File{Id: id, UploadedAt: now.Add(-24 * time.Hour * d).UnixMilli()}
-	}
-	files := []*storage.File{daysAgo(1, 1), daysAgo(2, 30), daysAgo(3, 100)}
-
-	cases := []struct {
-		name string
-		days int64
-		want []int64
-	}{
-		{"period not set", 0, nil},
-		{"thirty days", 30, []int64{1}},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			var got []int64
-			for _, f := range filterPlaybackPeriod(files, now, tc.days) {
-				got = append(got, f.GetId())
-			}
-
-			if len(got) != len(tc.want) {
-				t.Fatalf("filterPlaybackPeriod() ids = %v, want %v", got, tc.want)
-			}
-
-			for i := range got {
-				if got[i] != tc.want[i] {
-					t.Fatalf("filterPlaybackPeriod() ids = %v, want %v", got, tc.want)
-				}
-			}
-		})
-	}
+func downloadAgentRecords(s *PdfServiceImpl, opts *options.CreateOptions, w io.Writer) error {
+	return s.DownloadScreenrecordingArchive(context.Background(), opts, &domain.DownloadScreenrecordingArchiveRequest{AgentID: 1}, w)
 }
 
-func TestPlaybackPeriodFiles(t *testing.T) {
-	old := &storage.File{Id: 1, UploadedAt: time.Now().Add(-100 * 24 * time.Hour).UnixMilli()}
-
-	cases := []struct {
-		name        string
-		permissions []string
-		days        int64
-		wantFiles   int
-		wantErr     bool
-	}{
-		{"playback keeps old files", []string{permissionPlaybackRecordFile}, 30, 1, false},
-		{"time limited drops old files", []string{permissionTimeLimitedRecordFile}, 30, 0, true},
-		{"time limited without period", []string{permissionTimeLimitedRecordFile}, 0, 0, true},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			s := &PdfServiceImpl{store: &fakePdfStore{days: tc.days}}
-			a := &user_session.UserAuthSession{Permissions: tc.permissions}
-
-			got, err := s.playbackPeriodFiles(context.Background(), a, []*storage.File{old})
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("playbackPeriodFiles() err = %v, wantErr %v", err, tc.wantErr)
-			}
-
-			if len(got) != tc.wantFiles {
-				t.Errorf("playbackPeriodFiles() files = %d, want %d", len(got), tc.wantFiles)
-			}
-		})
-	}
+func downloadCallRecords(s *PdfServiceImpl, opts *options.CreateOptions, w io.Writer) error {
+	return s.DownloadCallScreenrecordingArchive(context.Background(), opts, &domain.DownloadCallScreenrecordingArchiveRequest{CallID: "1"}, w)
 }
