@@ -28,6 +28,89 @@ type HttpBinding struct {
 }
 
 var WebitelAPI = WebitelServicesInfo{
+	"ExportService": WebitelServices{
+		ObjClass:           "",
+		AdditionalLicenses: []string{},
+		WebitelMethods: map[string]WebitelMethod{
+			"CreateExport": WebitelMethod{
+				Access: 0,
+				Input:  "CreateExportRequest",
+				Output: "Export",
+				HttpBindings: []*HttpBinding{
+					{
+						Path:   "/exports",
+						Method: "POST",
+					},
+				},
+			},
+			"ListActiveExports": WebitelMethod{
+				Access: 0,
+				Input:  "ListActiveExportsRequest",
+				Output: "ListActiveExportsResponse",
+				HttpBindings: []*HttpBinding{
+					{
+						Path:   "/exports/active",
+						Method: "GET",
+					},
+				},
+			},
+			"GetExport": WebitelMethod{
+				Access: 0,
+				Input:  "GetExportRequest",
+				Output: "Export",
+				HttpBindings: []*HttpBinding{
+					{
+						Path:   "/exports/{id}",
+						Method: "GET",
+					},
+				},
+			},
+			"PauseExport": WebitelMethod{
+				Access: 0,
+				Input:  "PauseExportRequest",
+				Output: "Export",
+				HttpBindings: []*HttpBinding{
+					{
+						Path:   "/exports/{id}/pause",
+						Method: "POST",
+					},
+				},
+			},
+			"ResumeExport": WebitelMethod{
+				Access: 0,
+				Input:  "ResumeExportRequest",
+				Output: "Export",
+				HttpBindings: []*HttpBinding{
+					{
+						Path:   "/exports/{id}/resume",
+						Method: "POST",
+					},
+				},
+			},
+			"CancelExport": WebitelMethod{
+				Access: 0,
+				Input:  "CancelExportRequest",
+				Output: "Export",
+				HttpBindings: []*HttpBinding{
+					{
+						Path:   "/exports/{id}/cancel",
+						Method: "POST",
+					},
+				},
+			},
+			"DownloadExport": WebitelMethod{
+				Access: 0,
+				Input:  "DownloadExportRequest",
+				Output: "DownloadExportResponse",
+				HttpBindings: []*HttpBinding{
+					{
+						Path:   "/exports/{id}/download",
+						Method: "GET",
+					},
+				},
+			},
+		},
+	},
 	"PdfService": WebitelServices{
 		ObjClass:           "",
 		AdditionalLicenses: []string{},
