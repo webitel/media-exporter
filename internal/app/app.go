@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/webitel/media-exporter/api/cases"
 	"github.com/webitel/media-exporter/api/storage"
 	"github.com/webitel/media-exporter/auth"
 	"github.com/webitel/media-exporter/auth/manager/webitel_app"
@@ -28,10 +29,12 @@ type App struct {
 	Cache          *cache.RedisCache
 	server         *server.Server
 	StorageClient  storage.FileServiceClient
+	CasesClient    cases.CasesClient
 
 	// gRPC connections
 	storageConn    *grpc.ClientConn
 	webitelAppConn *grpc.ClientConn
+	casesConn      *grpc.ClientConn
 }
 
 // New creates a fully initialized App.
@@ -104,6 +107,18 @@ func (app *App) initGRPCClients() error {
 	if err != nil {
 		return errors.New("unable to create webitel app client", errors.WithCause(err))
 	}
+
+	app.casesConn, err = grpc.NewClient(
+		fmt.Sprintf("consul://%s/cases?wait=14s", app.Config.Consul.Address),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultServiceConfig(`{"loadBalancingPolicy": "round_robin"}`),
+	)
+	if err != nil {
+		return errors.New("unable to create cases client", errors.WithCause(err))
+	}
+
+	app.CasesClient = cases.NewCasesClient(app.casesConn)
+
 	return nil
 }
 
@@ -133,6 +148,7 @@ func (app *App) Start(ctx context.Context) error {
 
 	go app.server.Start()
 	app.StartExportWorker(ctx)
+	app.startExportJobs(ctx)
 
 	return <-app.exitCh
 }
@@ -158,6 +174,12 @@ func (app *App) Stop() error {
 			slog.Error("webitelAppConn close error", "err", err)
 		} else {
 			slog.Info("webitelAppConn closed")
+		}
+	}
+
+	if app.casesConn != nil {
+		if err := app.casesConn.Close(); err != nil {
+			slog.Error("casesConn close error", "err", err)
 		}
 	}
 

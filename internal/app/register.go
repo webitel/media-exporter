@@ -50,6 +50,22 @@ func RegisterServices(grpcServer *grpc.Server, appInstance *App) {
 			},
 			name: "Pdf",
 		},
+		{
+			init: func(a *App) (any, error) {
+				exportService, err := service.NewExportService(a.Store.Export(), log)
+				if err != nil {
+					return nil, fmt.Errorf("failed to init export service: %w", err)
+				}
+
+				return grpc2.NewExportHandler(exportService)
+			},
+			register: func(s *grpc.Server, svc any) {
+				if h, ok := svc.(mediaexporter.ExportServiceServer); ok {
+					mediaexporter.RegisterExportServiceServer(s, h)
+				}
+			},
+			name: "Export",
+		},
 	}
 
 	for _, s := range services {

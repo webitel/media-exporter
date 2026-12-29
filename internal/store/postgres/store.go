@@ -13,9 +13,10 @@ import (
 
 // Store is the struct implementing the Store interface.
 type Store struct {
-	pdfStore store.PdfStore
-	config   *conf.DatabaseConfig
-	conn     *pgxpool.Pool
+	pdfStore    store.PdfStore
+	exportStore store.ExportStore
+	config      *conf.DatabaseConfig
+	conn        *pgxpool.Pool
 }
 
 // New creates a new Store instance.
@@ -32,6 +33,19 @@ func (s *Store) Pdf() store.PdfStore {
 		s.pdfStore = cs
 	}
 	return s.pdfStore
+}
+
+func (s *Store) Export() store.ExportStore {
+	if s.exportStore == nil {
+		es, err := NewExportStore(s)
+		if err != nil {
+			return nil
+		}
+
+		s.exportStore = es
+	}
+
+	return s.exportStore
 }
 
 // Database returns the database connection or a custom error if it is not opened.
