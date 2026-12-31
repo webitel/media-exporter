@@ -12,9 +12,9 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"google.golang.org/grpc/status"
 
 	"github.com/webitel/media-exporter/api/storage"
-	"github.com/webitel/media-exporter/auth"
 	"github.com/webitel/media-exporter/internal/cache"
 	"github.com/webitel/media-exporter/internal/domain/model/options"
 	domain "github.com/webitel/media-exporter/internal/domain/model/pdf"
@@ -22,6 +22,7 @@ import (
 	"github.com/webitel/media-exporter/internal/store"
 	"github.com/webitel/media-exporter/internal/util"
 	"github.com/webitel/storage/gen/engine"
+	outerror "github.com/webitel/webitel-go-kit/pkg/errors"
 )
 
 type PdfService interface {
@@ -115,11 +116,12 @@ func (s *PdfServiceImpl) searchScreenrecordingArchiveFiles(ctx context.Context, 
 	const pageSize int32 = 1000
 
 	search := &storage.SearchScreenRecordingsByAgentRequest{
-		AgentId: req.AgentID,
-		Size:    pageSize,
-		Sort:    "+id",
-		Type:    storage.ScreenrecordingType_SCREENSHARING,
-		Channel: storage.ScreenrecordingChannel_SCREENRECORDING,
+		AgentId:     req.AgentID,
+		Size:        pageSize,
+		Sort:        "+id",
+		Type:        storage.ScreenrecordingType_SCREENSHARING,
+		Channel:     storage.ScreenrecordingChannel_SCREENRECORDING,
+		ForDownload: true,
 	}
 
 	// Explicitly selected files take precedence over the current date filter.
@@ -139,7 +141,7 @@ func (s *PdfServiceImpl) searchScreenrecordingArchiveFiles(ctx context.Context, 
 
 		response, err := s.storageClient.SearchScreenRecordingsByAgent(ctx, search)
 		if err != nil {
-			return nil, fmt.Errorf("SearchScreenRecordingsByAgent failed: %w", err)
+			return nil, fmt.Errorf("SearchScreenRecordingsByAgent failed: %w", storageError(err))
 		}
 
 		if response == nil || len(response.GetItems()) == 0 {
@@ -167,18 +169,9 @@ func (s *PdfServiceImpl) DownloadScreenrecordingArchive(ctx context.Context, opt
 		return errors.BadRequest("agent_id is required")
 	}
 
-	if err := checkDownloadRecords(opts.Auth); err != nil {
-		return err
-	}
-
 	ctx = util.ForwardIncomingHeaders(ctx, []string{"authorization", "x-req-id", "x-webitel-access"})
 
 	files, err := s.searchScreenrecordingArchiveFiles(ctx, req)
-	if err != nil {
-		return err
-	}
-
-	files, err = s.playbackPeriodFiles(ctx, opts.Auth, files)
 	if err != nil {
 		return err
 	}
@@ -238,65 +231,13 @@ func archiveEntryName(name, mimeType, fallback string) string {
 	return name
 }
 
-const (
-	permissionDownloadRecordFile    = "download_record_file"
-	permissionPlaybackRecordFile    = "playback_record_file"
-	permissionTimeLimitedRecordFile = "time_limited_record_file"
-	scopeRecordFile                 = "record_file"
-
-	errIDNoPermissionRecordFile = "call.recordings.access.forbidden"
-	errIDNoDownloadRecordFile   = "call.recordings.download.forbidden"
-)
-
-// checkDownloadRecords applies the storage rule for downloading records:
-// playback or time-limited, download_record_file and read access to record_file.
-func checkDownloadRecords(a auth.Auther) error {
-	perms := a.GetPermissions()
-	if !slices.Contains(perms, permissionPlaybackRecordFile) && !slices.Contains(perms, permissionTimeLimitedRecordFile) {
-		return errors.Forbidden("no permission to play back records", errors.WithID(errIDNoPermissionRecordFile))
+// storageError keeps the error ID of storage.
+func storageError(err error) error {
+	if appErr := outerror.AppErrorFromJson(status.Convert(err).Message()); appErr != nil {
+		return errors.Wrap(err, errors.WithID(appErr.GetId()))
 	}
 
-	scope := a.GetObjectScope(scopeRecordFile)
-	canRead := scope != nil && (!scope.IsObacUsed() && !scope.IsRbacUsed() || strings.Contains(scope.GetAccess(), "r"))
-
-	if !slices.Contains(perms, permissionDownloadRecordFile) || !canRead {
-		return errors.Forbidden("no permission to download records", errors.WithID(errIDNoDownloadRecordFile))
-	}
-
-	return nil
-}
-
-// playbackPeriodFiles keeps only the records the caller may play back.
-func (s *PdfServiceImpl) playbackPeriodFiles(ctx context.Context, a auth.Auther, files []*storage.File) ([]*storage.File, error) {
-	if slices.Contains(a.GetPermissions(), permissionPlaybackRecordFile) {
-		return files, nil
-	}
-
-	days, err := s.store.GetPlaybackPeriodDays(ctx, a.GetDomainId())
-	if err != nil {
-		return nil, err
-	}
-
-	files = filterPlaybackPeriod(files, time.Now(), days)
-	if len(files) == 0 {
-		return nil, errors.Forbidden("records are outside the playback period", errors.WithID(errIDNoPermissionRecordFile))
-	}
-
-	return files, nil
-}
-
-// filterPlaybackPeriod keeps files uploaded within the last days; zero days keeps none.
-func filterPlaybackPeriod(files []*storage.File, now time.Time, days int64) []*storage.File {
-	from := now.Add(-24 * time.Hour * time.Duration(days)).UnixMilli()
-	res := make([]*storage.File, 0, len(files))
-
-	for _, f := range files {
-		if f.GetUploadedAt() > from {
-			res = append(res, f)
-		}
-	}
-
-	return res
+	return err
 }
 
 // --- Screenshot Archive (ZIP) Exports ---
@@ -675,11 +616,12 @@ func (s *PdfServiceImpl) searchCallScreenrecordingArchiveFiles(ctx context.Conte
 	const pageSize int32 = 1000
 
 	search := &storage.SearchScreenRecordingsByCallRequest{
-		CallId:  req.CallID,
-		Size:    pageSize,
-		Sort:    "+id",
-		Type:    storage.ScreenrecordingType_SCREENSHARING,
-		Channel: storage.ScreenrecordingChannel_SCREENRECORDING,
+		CallId:      req.CallID,
+		Size:        pageSize,
+		Sort:        "+id",
+		Type:        storage.ScreenrecordingType_SCREENSHARING,
+		Channel:     storage.ScreenrecordingChannel_SCREENRECORDING,
+		ForDownload: true,
 	}
 
 	// Explicitly selected files take precedence over the date filter.
@@ -699,7 +641,7 @@ func (s *PdfServiceImpl) searchCallScreenrecordingArchiveFiles(ctx context.Conte
 
 		response, err := s.storageClient.SearchScreenRecordingsByCall(ctx, search)
 		if err != nil {
-			return nil, fmt.Errorf("SearchScreenRecordingsByCall failed: %w", err)
+			return nil, fmt.Errorf("SearchScreenRecordingsByCall failed: %w", storageError(err))
 		}
 
 		if response == nil || len(response.GetItems()) == 0 {
@@ -727,18 +669,9 @@ func (s *PdfServiceImpl) DownloadCallScreenrecordingArchive(ctx context.Context,
 		return errors.BadRequest("call_id is required")
 	}
 
-	if err := checkDownloadRecords(opts.Auth); err != nil {
-		return err
-	}
-
 	ctx = util.ForwardIncomingHeaders(ctx, []string{"authorization", "x-req-id", "x-webitel-access"})
 
 	files, err := s.searchCallScreenrecordingArchiveFiles(ctx, req)
-	if err != nil {
-		return err
-	}
-
-	files, err = s.playbackPeriodFiles(ctx, opts.Auth, files)
 	if err != nil {
 		return err
 	}
